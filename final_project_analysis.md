@@ -39,8 +39,9 @@ There are two ways to run the analysis:
   [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data) (they
   come as `.tar.xz` archives; about 940 MB once unpacked), unpack them
   into `data/raw/` and knit. The free-throw dataset is then rebuilt from
-  scratch, which takes a minute or two. To use a different folder,
-  change `raw_folder` in the header (or knit with parameters).
+  scratch, which takes from a few seconds to a minute, depending on the
+  computer. To use a different folder, change `raw_folder` in the header
+  (or knit with parameters).
 
 Missing packages are installed automatically. Output tables are written
 to `data/derived/` and figures to `figures/`.

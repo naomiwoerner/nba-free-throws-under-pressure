@@ -18,7 +18,7 @@ params:
 There are two ways to run the analysis:
 
 * **Quick (no download needed):** just knit. If the raw play-by-play files are not in `data/raw/`, the free-throw dataset is read from `data/derived/free_throws.csv.gz` (one row per free throw), which is included in the repository.
-* **Full rebuild from the raw data:** download the 10 regular-season files `nbastats_2015` … `nbastats_2024` from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data) (they come as `.tar.xz` archives; about 940 MB once unpacked), unpack them into `data/raw/` and knit. The free-throw dataset is then rebuilt from scratch, which takes a minute or two. To use a different folder, change `raw_folder` in the header (or knit with parameters).
+* **Full rebuild from the raw data:** download the 10 regular-season files `nbastats_2015` … `nbastats_2024` from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data) (they come as `.tar.xz` archives; about 940 MB once unpacked), unpack them into `data/raw/` and knit. The free-throw dataset is then rebuilt from scratch, which takes from a few seconds to a minute, depending on the computer. To use a different folder, change `raw_folder` in the header (or knit with parameters).
 
 Missing packages are installed automatically. Output tables are written to `data/derived/` and figures to `figures/`.
 
