@@ -1,0 +1,446 @@
+---
+title: "Free Throws Under Pressure: Data Analysis"
+author: "Naomi Woerner, Brian, Shane, Sydney"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+  github_document:
+    toc: true
+    html_preview: false
+params:
+  raw_folder: "data/raw"
+---
+
+## How to run this file
+
+There are two ways to run the analysis:
+
+* **Quick (no download needed):** just knit. If the raw play-by-play files are not in `data/raw/`, the free-throw dataset is read from `data/derived/free_throws.csv.gz` (one row per free throw), which is included in the repository.
+* **Full rebuild from the raw data:** download the 10 regular-season files `nbastats_2015` … `nbastats_2024` from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data) (they come as `.tar.xz` archives; about 940 MB once unpacked), unpack them into `data/raw/` and knit. The free-throw dataset is then rebuilt from scratch, which takes a minute or two. To use a different folder, change `raw_folder` in the header (or knit with parameters).
+
+Missing packages are installed automatically. Output tables are written to `data/derived/` and figures to `figures/`.
+
+```{r setup, message = FALSE}
+raw_folder     <- params$raw_folder   # folder with the 10 nbastats_ CSV files
+derived_folder <- "data/derived"      # derived tables (and the free_throws.csv.gz fallback)
+figure_folder  <- "figures"
+dir.create(derived_folder, showWarnings = FALSE, recursive = TRUE)
+dir.create(figure_folder,  showWarnings = FALSE, recursive = TRUE)
+
+raw_files     <- file.path(raw_folder, sprintf("nbastats_%d.csv", 2015:2024))
+free_throw_gz <- file.path(derived_folder, "free_throws.csv.gz")
+use_raw       <- all(file.exists(raw_files))
+if (!use_raw && !file.exists(free_throw_gz)) {
+  stop("Neither the raw files (", paste(basename(raw_files[!file.exists(raw_files)]), collapse = ", "),
+       ") nor '", free_throw_gz, "' were found. See 'How to run this file' at the top.")
+}
+
+# Install any missing packages, then load them (R.utils lets data.table read .gz files)
+pkgs <- c("data.table", "ggplot2", if (!use_raw) "R.utils")
+for (pkg in pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg, repos = "https://cloud.r-project.org")
+}
+library(data.table)
+library(ggplot2)
+theme_set(theme_minimal(base_size = 12))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4.5,
+                      fig.path = paste0(figure_folder, "/"))
+
+# Helpers for numbers quoted in the text
+num  <- function(x, digits = 2) sub("^-", "−", formatC(x, format = "f", digits = digits))
+ci   <- function(lo, hi, digits = 2) sprintf("[%s, %s]", num(lo, digits), num(hi, digits))
+pval <- function(p) if (p < 0.001) "p < 0.001" else paste("p =", formatC(signif(p, 2), format = "fg", digits = 2, flag = "#"))
+big  <- function(n) format(n, big.mark = ",")
+```
+
+## Research question and hypotheses
+
+**Question:** Do NBA players shoot free throws worse when the game is on the line?
+
+**Pressure** = a free throw in the 4th quarter or overtime with 60 seconds or less left on the clock and the score within 5 points before the shot. Every other free throw is **normal**.
+
+We answer two different questions, and they use different observational units:
+
+| Question | Unit | Hypotheses |
+|---|---|---|
+| Pooled: is the league-wide FT% different in pressure situations? | one free throw | H₀: p_pressure = p_normal vs. Hₐ: p_pressure ≠ p_normal |
+| Within-player (primary): does the *same* player shoot worse under pressure? | one player | H₀: μ_d = 0 vs. Hₐ: μ_d ≠ 0, where d = pressure FT% − normal FT% (percentage points) |
+| Ability: does the change depend on how good a shooter the player is? | one player | H₀: β₁ = 0 vs. Hₐ: β₁ ≠ 0 in d = β₀ + β₁·x + ε |
+
+We treat the within-player paired t-test as our **primary** analysis. Everything else is supporting or a robustness check.
+
+## 1. Building the free-throw dataset
+
+Data: NBA regular-season play-by-play, 2015-16 through 2024-25, from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data). This chunk pulls every free throw out of the play-by-play, so the whole analysis can be rerun from the raw files. If the raw files are not available, it reads the saved result instead.
+
+```{r build-free-throws}
+# Pull every free throw out of one season of play-by-play
+extract_free_throws <- function(year) {
+  pbp <- fread(file.path(raw_folder, sprintf("nbastats_%d.csv", year)),
+               select = c("GAME_ID", "EVENTNUM", "EVENTMSGTYPE", "PERIOD", "PCTIMESTRING",
+                          "HOMEDESCRIPTION", "VISITORDESCRIPTION", "SCOREMARGIN", "PLAYER1_ID", "PLAYER1_NAME"),
+               colClasses = list(character = c("GAME_ID", "SCOREMARGIN", "PCTIMESTRING")))
+
+  # Regular-season games only (3rd digit of the 10-digit GAME_ID is 2)
+  pbp[, GAME_ID := sprintf("%010.0f", as.numeric(GAME_ID))]
+  pbp <- pbp[substr(GAME_ID, 3, 3) == "2"]
+  setorder(pbp, GAME_ID, EVENTNUM)
+
+  # Margin (home - away) is only listed when the score changes: carry it forward, then lag it to get the margin BEFORE each event
+  pbp[, margin := suppressWarnings(as.numeric(ifelse(SCOREMARGIN == "TIE", "0", SCOREMARGIN)))]
+  pbp[, margin := nafill(margin, type = "locf"), by = GAME_ID]
+  pbp[is.na(margin), margin := 0]
+  pbp[, margin_before := shift(margin, 1, fill = 0), by = GAME_ID]
+
+  # Free throws only (event type 3), without technical and flagrant free throws
+  ft <- pbp[EVENTMSGTYPE == 3]
+  ft[, desc := paste(fcoalesce(HOMEDESCRIPTION, ""), fcoalesce(VISITORDESCRIPTION, ""))]
+  ft <- ft[!grepl("Technical|Flagrant", desc, ignore.case = TRUE)]
+
+  ft[, made := !grepl("MISS", desc)]
+  ft[, seconds_left := as.numeric(sub(":.*", "", PCTIMESTRING)) * 60 + as.numeric(sub(".*:", "", PCTIMESTRING))]
+  ft[, season := sprintf("%d-%02d", year, (year + 1) %% 100)]
+  ft[, .(season, GAME_ID, PLAYER1_ID, PLAYER1_NAME, PERIOD, seconds_left, margin_before, made)]
+}
+
+if (use_raw) {
+  free_throws <- rbindlist(lapply(2015:2024, extract_free_throws))
+  cat("Free throws built from the raw play-by-play files.\n")
+} else {
+  free_throws <- fread(free_throw_gz, colClasses = list(character = "GAME_ID"))
+  cat("Raw files not found: free throws read from", free_throw_gz, "\n")
+}
+```
+
+```{r label-pressure}
+# Pressure flag (main definition); reused with other cutoffs in the robustness checks
+is_pressure <- function(ft, seconds = 60, margin = 5) {
+  ft$PERIOD >= 4 & ft$seconds_left <= seconds & abs(ft$margin_before) <= margin
+}
+free_throws[, pressure := is_pressure(free_throws)]
+
+# One name per player: the spelling he appears under most often
+free_throws[, PLAYER1_NAME := names(which.max(table(PLAYER1_NAME))), by = PLAYER1_ID]
+
+# Save the free-throw dataset (compressed) when it was rebuilt from the raw files
+if (use_raw) fwrite(free_throws, free_throw_gz)
+```
+
+`margin_before` is the home team's lead before the shot. Only its absolute value matters for the pressure definition. No rows have missing values:
+
+```{r missing-check}
+colSums(is.na(free_throws))
+```
+
+## 2. Pooled results (unit = one free throw)
+
+```{r pooled}
+pooled <- free_throws[, .(attempts = .N, made = sum(made), missed = sum(!made), FT_pct = round(100 * mean(made), 2)),
+                      by = .(situation = fifelse(pressure, "pressure", "normal"))][order(situation)]
+pooled
+league_avg <- 100 * free_throws[pressure == FALSE, mean(made)]
+fwrite(pooled, file.path(derived_folder, "pooled_ft_results.csv"))
+```
+
+```{r pooled-chart, fig.width = 5, fig.height = 4}
+# Pooled FT% bar chart (shown here and saved as a PNG)
+draw_pooled_chart <- function() {
+  bp <- barplot(pooled$FT_pct, names.arg = c("Normal", "Pressure"),
+                col = c("#8A93A6", "#E8722A"), border = NA,
+                ylim = c(0, 100), yaxt = "n", ylab = "Free-throw percentage",
+                main = "Pooled FT%: normal vs. pressure")
+  axis(2, at = seq(0, 100, 25), labels = paste0(seq(0, 100, 25), "%"), las = 1)
+  text(bp, pooled$FT_pct + 5, sprintf("%.2f%%", pooled$FT_pct), font = 2)
+}
+draw_pooled_chart()
+
+png(file.path(figure_folder, "pooled_ft_bar_chart.png"), width = 1600, height = 1200, res = 200)
+draw_pooled_chart()
+invisible(dev.off())
+```
+
+Contingency table (all `r big(nrow(free_throws))` free throws):
+
+```{r pooled-chisq}
+pooled_table <- table(Situation = ifelse(free_throws$pressure, "pressure", "normal"),
+                      Result = ifelse(free_throws$made, "made", "missed"))
+addmargins(pooled_table)
+chisq.test(pooled_table)
+```
+
+**Caution:** the chi-square test treats all `r big(nrow(free_throws))` free throws as independent. Shots by the same player, in the same game, or on the same trip to the line are correlated, so this p-value overstates precision. We report it only to describe the pooled pattern, not as our main evidence.
+
+### Pooled FT% by season
+
+```{r by-season}
+by_season <- free_throws[, .(attempts_normal   = sum(!pressure),
+                             attempts_pressure = sum(pressure),
+                             FT_pct_normal     = round(100 * mean(made[!pressure]), 2),
+                             FT_pct_pressure   = round(100 * mean(made[pressure]), 2)),
+                         by = season][order(season)]
+by_season
+fwrite(by_season, file.path(derived_folder, "results_by_season.csv"))
+```
+
+The pooled pressure FT% is higher than the normal FT% in `r by_season[, sum(FT_pct_pressure > FT_pct_normal)]` of `r nrow(by_season)` seasons, so the pooled pattern is not driven by one unusual season.
+
+### Why does the pooled FT% go *up* under pressure?
+
+Pressure free throws are not a random sample of shooters: teams get the ball to (and foul) different players late in close games. If every pressure free throw had been taken at the shooter's own **normal** FT%, the pooled pressure FT% would be:
+
+```{r composition}
+player_normal <- free_throws[pressure == FALSE, .(own_normal_pct = mean(made)), by = PLAYER1_ID]
+pressure_shots <- merge(free_throws[pressure == TRUE], player_normal, by = "PLAYER1_ID")
+
+composition <- data.table(
+  pressure_FTs_used       = nrow(pressure_shots),
+  expected_if_no_pressure = round(100 * mean(pressure_shots$own_normal_pct), 2),
+  actual_pressure_pct     = round(100 * mean(pressure_shots$made), 2)
+)
+composition
+```
+
+So the shooters who take pressure free throws are better than average, which pushes the pooled pressure % up. Compared to what *those same shooters* normally make, they shoot worse. That is why the within-player comparison is our primary analysis.
+
+## 3. Forming the player sample (unit = one player)
+
+To compare each player with himself, a player needs enough free throws in both situations for his two percentages to be meaningful. We required **at least 100 normal and at least 30 pressure free throws** over the 10 seasons (all seasons combined per player). Every qualifying player counts **equally** in the player-level tests.
+
+```{r build-players}
+# One row per player: attempts and FT% in each situation
+make_players <- function(ft, min_normal = 100, min_pressure = 30) {
+  league <- 100 * ft[pressure == FALSE, mean(made)]
+  p <- ft[, .(normal_attempts   = sum(!pressure),
+              pressure_attempts = sum(pressure),
+              normal_pct        = 100 * sum(made & !pressure) / sum(!pressure),
+              pressure_pct      = 100 * sum(made & pressure)  / sum(pressure)),
+          by = .(PLAYER1_ID, PLAYER1_NAME)]
+  p <- p[normal_attempts >= min_normal & pressure_attempts >= min_pressure]
+  p[, difference      := pressure_pct - normal_pct]
+  p[, centered_normal := normal_pct - league]
+  p[]
+}
+
+players <- make_players(free_throws)
+cuts <- quantile(players$normal_pct, c(0, 1/3, 2/3, 1))
+players[, ability_third := cut(normal_pct, cuts, labels = c("Lower", "Middle", "Upper"), include.lowest = TRUE)]
+fwrite(players, file.path(derived_folder, "players.csv"))
+
+cat("Ability-third cutoffs (normal FT%):", round(cuts[2:3], 1), "\n")
+```
+
+Ability thirds split the `r nrow(players)` players into equal groups by normal FT%: **Lower** below `r round(cuts[2], 1)`%, **Middle** `r round(cuts[2], 1)`–`r round(cuts[3], 1)`%, **Upper** above `r round(cuts[3], 1)`%.
+
+How we got from every free throw to the analysis sample:
+
+```{r sample-flow}
+all_players <- free_throws[, .(normal_attempts = sum(!pressure), pressure_attempts = sum(pressure)), by = PLAYER1_ID]
+
+flow <- data.table(
+  step = c("All free throws (players who shot any FT)",
+           "Players with >= 1 pressure FT",
+           "... and >= 100 normal FTs",
+           "... and >= 30 pressure FTs (analysis sample)"),
+  n_players = c(nrow(all_players),
+              all_players[pressure_attempts >= 1, .N],
+              all_players[pressure_attempts >= 1 & normal_attempts >= 100, .N],
+              nrow(players))
+)
+flow[, n_free_throws := c(nrow(free_throws), NA, NA, sum(players$normal_attempts + players$pressure_attempts))]
+flow
+
+players[, .(players = .N, normal_FTs = sum(normal_attempts), pressure_FTs = sum(pressure_attempts))]
+```
+
+Players who were excluded took `r big(nrow(free_throws) - sum(players$normal_attempts + players$pressure_attempts))` free throws, but only `r big(sum(free_throws$pressure) - sum(players$pressure_attempts))` of the `r big(sum(free_throws$pressure))` pressure free throws: most pressure shots come from players in our sample.
+
+### Sample distributions
+
+```{r distributions, fig.height = 3.5}
+ggplot(players, aes(pressure_attempts)) +
+  geom_histogram(binwidth = 10, boundary = 30, fill = "grey60", color = "white") +
+  labs(x = "Pressure free throws per player", y = "Players",
+       title = paste0("Pressure attempts (", nrow(players), " players)"))
+
+ggplot(players, aes(normal_pct)) +
+  geom_histogram(binwidth = 2, fill = "grey60", color = "white") +
+  geom_vline(xintercept = league_avg, linetype = "dashed") +
+  labs(x = "Normal FT% (dashed = league average)", y = "Players", title = "Normal FT%")
+
+ggplot(players, aes(difference)) +
+  geom_histogram(binwidth = 2, boundary = 0, fill = "grey60", color = "white") +
+  geom_vline(xintercept = 0) +
+  geom_vline(xintercept = mean(players$difference), linetype = "dashed") +
+  labs(x = "Pressure FT% − normal FT% (percentage points)", y = "Players", title = "Within-player change")
+
+players[, .(n = .N, mean = mean(difference), sd = sd(difference), median = median(difference),
+            min = min(difference), max = max(difference), players_worse = sum(difference < 0))][, lapply(.SD, round, 2)]
+```
+
+## 4. Paired t-test (primary analysis)
+
+H₀: μ_d = 0 vs. Hₐ: μ_d ≠ 0, where d = pressure FT% − normal FT% for each player (percentage points), n = `r nrow(players)` players, df = `r nrow(players) - 1`.
+
+```{r paired-t}
+paired <- t.test(players$pressure_pct, players$normal_pct, paired = TRUE)
+paired
+```
+
+**Assumptions**
+
+* *Independence:* each player contributes one difference, and different players' differences are treated as independent. (A player's own free throws are not independent of each other, but they are summarized into one number per player.)
+* *Normality:* the differences are roughly symmetric (histogram above, Q-Q plot below), and with n = `r nrow(players)` the CLT makes the t-test reliable.
+* *Noise:* a pressure FT% from as few as `r min(players$pressure_attempts)` attempts is noisy (that is why SD ≈ `r num(sd(players$difference), 1)` points), but noise in d widens the CI; it does not bias the mean.
+
+```{r qq, fig.height = 3.5, fig.width = 4.5}
+ggplot(players, aes(sample = difference)) + stat_qq() + stat_qq_line() +
+  labs(title = "Q-Q plot of player differences", x = "Theoretical quantiles", y = "Sample quantiles")
+```
+
+**Weighting check.** The t-test weights every player equally. Weighting by attempts instead (pooling all `r nrow(players)` players' shots) gives:
+
+```{r weighting}
+players[, .(player_weighted_change   = round(mean(difference), 2),
+            attempt_weighted_change  = round(weighted.mean(difference, pressure_attempts), 2))]
+
+# Pooling all shots of the analysis sample ignores who took them
+free_throws[PLAYER1_ID %in% players$PLAYER1_ID, .(attempts = .N, FT_pct = round(100 * mean(made), 2)), by = pressure]
+```
+
+Pooling the `r nrow(players)` players' shots makes normal and pressure FT% look almost equal, because the players with the most pressure attempts are the best shooters. The paired test avoids this by comparing each player only with himself.
+
+**Interpretation:** among these `r nrow(players)` players, free-throw percentage was on average about `r num(abs(paired$estimate), 1)` percentage points lower in pressure situations than in normal situations (95% CI from about `r num(paired$conf.int[1], 1)` to `r num(paired$conf.int[2], 1)`). This is a small average decrease, not evidence that every player shoots worse: `r sum(players$difference >= 0)` of `r nrow(players)` players actually shot the same or better.
+
+## 5. Change by ability group (unit = one player)
+
+Players are split into thirds by normal FT%. For each third we test H₀: μ_d = 0 with a one-sample t-test on the players' differences, then use a Bonferroni adjustment (× 3) because we run three tests. A one-way ANOVA tests whether the mean change differs between thirds at all.
+
+```{r by-third}
+# Summary and one-sample t-test for a group of players
+summarise_group <- function(d) {
+  tt <- t.test(d$difference)
+  data.table(players = nrow(d), normal_FTs = sum(d$normal_attempts), pressure_FTs = sum(d$pressure_attempts),
+             avg_normal_pct = mean(d$normal_pct), mean_change = mean(d$difference), sd = sd(d$difference),
+             ci_low = tt$conf.int[1], ci_high = tt$conf.int[2], t = unname(tt$statistic), p = tt$p.value)
+}
+
+# One row per third (Bonferroni-adjusted), plus an "All" row (the paired t-test, unadjusted)
+by_third <- players[, summarise_group(.SD), by = ability_third][order(ability_third)]
+by_third[, p_bonferroni := pmin(1, 3 * p)]
+ability_table <- rbind(by_third[, ability_third := as.character(ability_third)],
+                       cbind(ability_third = paste("All", nrow(players)), summarise_group(players), p_bonferroni = NA))
+ability_table[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 3) else x)]
+fwrite(ability_table, file.path(derived_folder, "players_by_ability_third.csv"))
+
+anova_fit <- summary(aov(difference ~ ability_third, data = players))
+anova_fit
+anova_p <- anova_fit[[1]][["Pr(>F)"]][1]
+```
+
+For transparency, here are the exact attempt counts behind each third (made / attempts). We do **not** run attempt-level chi-square tests on these, because attempts within a player are not independent.
+
+```{r third-counts}
+ft_sample <- merge(free_throws, players[, .(PLAYER1_ID, ability_third)], by = "PLAYER1_ID")
+dcast(ft_sample[, .(cell = sprintf("%d / %d (%.2f%%)", sum(made), .N, 100 * mean(made))),
+                by = .(ability_third, situation = fifelse(pressure, "pressure", "normal"))],
+      ability_third ~ situation, value.var = "cell")
+```
+
+## 6. Linear regression: does ability predict the change?
+
+**Model:** d_i = β₀ + β₁·x_i + ε_i, for i = 1, …, `r nrow(players)` players
+
+* y = d_i = pressure FT% − normal FT% (percentage points)
+* x_i = normal FT% − league average normal FT% (`r num(league_avg)`%), in percentage points
+* β₀ = expected change for a league-average shooter; β₁ = extra change per 1-point-better normal FT%
+* H₀: β₁ = 0 vs. Hₐ: β₁ ≠ 0 (and H₀: β₀ = 0)
+
+```{r regression}
+model_main <- lm(difference ~ centered_normal, data = players)
+summary(model_main)
+confint(model_main)
+
+reg    <- coef(summary(model_main))
+reg_ci <- confint(model_main)
+r2     <- summary(model_main)$r.squared
+```
+
+```{r diagnostics, fig.height = 4, fig.width = 8}
+par(mfrow = c(1, 2))
+plot(model_main, which = 1:2)
+```
+
+Residuals show no clear curve or funnel, and the Q-Q plot is close to a line, so the linear model assumptions look reasonable. But R² ≈ `r num(r2)`: ability explains very little of the variation in d, and the slope is `r if (reg[2, 4] < 0.05) "significant" else "not significant"` at the 5% level (95% CI `r ci(reg_ci[2, 1], reg_ci[2, 2])`, `r pval(reg[2, 4])`).
+
+Intercept: β₀ = `r num(reg[1, 1])` is the predicted change for a league-average (`r num(league_avg)`%) shooter. Its 95% CI `r ci(reg_ci[1, 1], reg_ci[1, 2])` `r if (reg_ci[1, 1] < 0 && reg_ci[1, 2] > 0) "contains" else "does not contain"` 0 (`r pval(reg[1, 4])`). Why is the intercept `r num(reg[1, 1])` but the paired t-test `r num(mean(players$difference))`? The intercept is for a `r num(league_avg)`% shooter, but our `r nrow(players)` players average about `r num(mean(players$normal_pct), 1)`% (x ≈ +`r num(mean(players$centered_normal), 1)`). Plugging that in gives `r num(reg[1, 1])` + (`r num(reg[2, 1])`) × `r num(mean(players$centered_normal), 1)` ≈ `r num(reg[1, 1] + reg[2, 1] * mean(players$centered_normal))`: same model, different player.
+
+### Mathematical coupling / regression to the mean
+
+Normal FT% appears in **both** x and y (y = pressure% − normal%). Any random luck in a player's normal FT% raises x and lowers y at the same time, which creates a negative slope even if pressure has no effect. To remove this, we split each player's normal free throws into two halves (alternating shots): **half A** measures ability (x) and **half B** is the baseline for the change (y). Now the luck in x and y comes from different shots.
+
+```{r split-half}
+ft_normal <- free_throws[pressure == FALSE & PLAYER1_ID %in% players$PLAYER1_ID]
+ft_normal[, half := fifelse(seq_len(.N) %% 2 == 1, "A", "B"), by = PLAYER1_ID]
+
+split <- dcast(ft_normal[, .(pct = 100 * mean(made)), by = .(PLAYER1_ID, half)], PLAYER1_ID ~ half, value.var = "pct")
+split <- merge(split, players[, .(PLAYER1_ID, pressure_pct)], by = "PLAYER1_ID")
+split[, `:=`(x_ability = A - league_avg, y_change = pressure_pct - B)]
+
+model_split <- lm(y_change ~ x_ability, data = split)
+cbind(estimate = coef(model_split), confint(model_split), p = coef(summary(model_split))[, 4])
+
+split_slope <- coef(model_split)[2]
+split_p     <- coef(summary(model_split))[2, 4]
+```
+
+With coupling removed the slope goes from `r num(reg[2, 1])` (`r pval(reg[2, 4])`) to `r num(split_slope)` (`r pval(split_p)`). We conclude there is **no reliable evidence** that a player's ability predicts how much he drops under pressure.
+
+## 7. Robustness checks
+
+Each row rebuilds the player sample with a different choice and reruns the paired t-test. This answers two questions: would the result change with a different attempt threshold, or with a different pressure definition?
+
+```{r robustness}
+paired_row <- function(label, ft, min_pressure = 30) {
+  p  <- make_players(ft, min_pressure = min_pressure)
+  tt <- t.test(p$difference)
+  data.table(check = label, players = nrow(p), pressure_FTs = sum(p$pressure_attempts),
+             mean_change = round(mean(p$difference), 2),
+             ci = sprintf("[%.2f, %.2f]", tt$conf.int[1], tt$conf.int[2]), p_value = signif(tt$p.value, 2))
+}
+
+relabel <- function(seconds, margin) copy(free_throws)[, pressure := is_pressure(.SD, seconds, margin)]
+
+robust <- rbind(
+  paired_row("Main: 60 s, within 5, >= 30 pressure FTs", free_throws),
+  paired_row("Min 20 pressure FTs", free_throws, 20),
+  paired_row("Min 40 pressure FTs", free_throws, 40),
+  paired_row("Min 50 pressure FTs", free_throws, 50),
+  paired_row("Pressure = last 2 min, within 5", relabel(120, 5)),
+  paired_row("Pressure = last 60 s, within 3", relabel(60, 3)),
+  paired_row("Pressure = last 2 min, within 3", relabel(120, 3), 20),
+  paired_row("No COVID seasons (2019-20, 2020-21)", free_throws[!season %in% c("2019-20", "2020-21")])
+)
+robust
+```
+
+(The "last 2 min, within 3" row uses a 20-attempt minimum because the narrower window leaves fewer players with 30 pressure shots.)
+
+In `r sum(robust$p_value < 0.05 & robust$mean_change < 0)` of `r nrow(robust)` versions the average change is a significant drop at the 5% level, ranging from `r num(min(-robust$mean_change), 1)` to `r num(max(-robust$mean_change), 1)` points (largest p-value `r max(robust$p_value)`).
+
+## 8. Summary
+
+| Analysis | Unit | Result |
+|---|---|---|
+| Pooled FT% | free throw | Pressure FT% is *higher* (`r num(pooled[situation == "pressure", FT_pct])`% vs `r num(pooled[situation == "normal", FT_pct])`%), because better shooters take more pressure FTs (expected `r num(composition$expected_if_no_pressure)`% at their own normal rates); the chi-square p-value overstates precision |
+| Paired t-test (primary) | player | Average change of `r num(paired$estimate)` points, 95% CI `r ci(paired$conf.int[1], paired$conf.int[2])`, t = `r num(paired$statistic)`, df = `r paired$parameter`, `r pval(paired$p.value)` |
+| Ability thirds | player | Bonferroni-adjusted p: lower `r pval(by_third[ability_third == "Lower", p_bonferroni])`, middle `r pval(by_third[ability_third == "Middle", p_bonferroni])`, upper `r pval(by_third[ability_third == "Upper", p_bonferroni])`; ANOVA across thirds `r pval(anova_p)` |
+| Regression | player | Intercept `r num(reg[1, 1])`, 95% CI `r ci(reg_ci[1, 1], reg_ci[1, 2])`, `r pval(reg[1, 4])`; slope `r num(reg[2, 1])`, 95% CI `r ci(reg_ci[2, 1], reg_ci[2, 2])`, `r pval(reg[2, 4])`, R² = `r num(r2)`; after removing coupling, slope `r num(split_slope)` (`r pval(split_p)`) |
+| Robustness | player | `r sum(robust$p_value < 0.05 & robust$mean_change < 0)` of `r nrow(robust)` versions give a significant drop, of `r num(min(-robust$mean_change), 1)` to `r num(max(-robust$mean_change), 1)` points |
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```

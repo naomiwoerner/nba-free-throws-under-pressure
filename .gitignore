@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+
+# knitr / rmarkdown intermediates
+*_cache/
+*_files/
+
+# Raw play-by-play data (too large; see README for download steps)
+data/raw/*
+!data/raw/README.md
+*.tar.xz
+nbastats_*.csv
+
+# Uncompressed free-throw dataset (the .gz version is tracked)
+free_throws.csv
